@@ -31,14 +31,87 @@ struct _FuIgscDevice {
 #define FU_IGSC_DEVICE_MEI_WRITE_TIMEOUT 60000	/* 60 sec */
 #define FU_IGSC_DEVICE_MEI_READ_TIMEOUT	 480000 /* 480 sec */
 
+/* the GSC has its own MKHI client, distinct from the PCH one in fu-heci-device.h */
+#define FU_IGSC_DEVICE_UUID_MKHI "e2c2afa2-3817-4d19-9d95-06b16b588a5d"
+
+#define FU_IGSC_DEVICE_PID_ARC_PRO_B70	0xE223
 #define HECI1_CSE_FS_MODE_MASK 0x3
 #define HECI1_CSE_FS_CP_MODE   0x3
 
 #define HECI1_CSE_FS_BACKGROUND_OPERATION_NEEDED_BIT (1 << 13)
+#define FU_IGSC_DEVICE_FEATURE_PCIE_DOWNGRADE (1u << 1)
+
+typedef struct {
+	guint32 capabilities;
+	guint32 enabled;
+	guint32 configurable;
+	guint32 pending;
+	guint32 defaults;
+} FuIgscDeviceFeatureState;
 
 G_DEFINE_TYPE(FuIgscDevice, fu_igsc_device, FU_TYPE_HECI_DEVICE)
 
 #define GSC_FWU_GET_CONFIG_FORMAT_VERSION 0x1
+
+static guint
+fu_igsc_device_link_speed_to_gen(const gchar *value)
+{
+	const gdouble speeds[] = {2.4, 4.5, 7.0, 15.0, 31.0, 63.0};
+	gdouble speed_gt = g_ascii_strtod(value, NULL);
+	guint gen = 0;
+
+	for (guint i = 0; i < G_N_ELEMENTS(speeds); i++) {
+		if (speed_gt >= speeds[i])
+			gen = i + 1;
+	}
+	return gen;
+}
+
+static gchar *
+fu_igsc_device_get_link_sysfs_path(FuIgscDevice *self, GError **error)
+{
+	const gchar *sysfs_path;
+	guint bdf_cnt = 0;
+	g_autoptr(FuDevice) parent = NULL;
+	g_auto(GStrv) split = NULL;
+	g_autoptr(GString) path = g_string_new(NULL);
+	g_autofree gchar *root_port_path = NULL;
+
+	parent = fu_device_get_backend_parent_with_subsystem(FU_DEVICE(self), "pci", error);
+	if (parent == NULL)
+		return NULL;
+	sysfs_path = fu_udev_device_get_sysfs_path(FU_UDEV_DEVICE(parent));
+	if (sysfs_path == NULL) {
+		g_set_error_literal(error,
+				    FWUPD_ERROR,
+				    FWUPD_ERROR_INTERNAL,
+				    "no sysfs path for the PCI parent");
+		return NULL;
+	}
+	split = g_strsplit(sysfs_path, "/", -1);
+	for (guint i = 0; split[i] != NULL; i++) {
+		if (split[i][0] == '\0')
+			continue;
+		g_string_append_printf(path, "/%s", split[i]);
+		if (g_str_has_prefix(split[i], "pci") || g_strrstr(split[i], ":") == NULL ||
+		    g_strrstr(split[i], ".") == NULL)
+			continue;
+		if (++bdf_cnt == 1)
+			root_port_path = g_strdup(path->str);
+		else
+			return g_string_free(g_steal_pointer(&path), FALSE);
+	}
+
+	/* endpoint hangs directly off the root port */
+	if (root_port_path != NULL)
+		return g_steal_pointer(&root_port_path);
+	g_set_error(error,
+		    FWUPD_ERROR,
+		    FWUPD_ERROR_NOT_FOUND,
+		    "no PCI root port found in %s",
+		    sysfs_path);
+	return NULL;
+}
 
 static void
 fu_igsc_device_to_string(FuDevice *device, guint idt, GString *str)
@@ -292,6 +365,166 @@ fu_igsc_device_get_config(FuIgscDevice *self, GError **error)
 	self->oprom_code_devid_enforcement =
 	    fu_igsc_fwu_heci_get_config_res_get_flags(st_res) &
 	    FU_IGSC_FWU_HECI_GET_CONFIG_FLAG_OPROM_CODE_DEVID_ENFORCEMENT;
+	return TRUE;
+}
+
+static gchar *
+fu_igsc_device_bin2hex(const guint8 *buf, gsize bufsz)
+{
+	GString *str = g_string_new(NULL);
+	for (gsize i = 0; i < bufsz; i++)
+		g_string_append_printf(str, "%02x ", buf[i]);
+	return g_string_free(str, FALSE);
+}
+
+static gboolean
+fu_igsc_device_gfsp_command(FuIgscDevice *self,
+			    const guint8 *req_buf,
+			    gsize req_bufsz,
+			    guint8 *res_buf,
+			    gsize res_bufsz,
+			    GError **error)
+{
+	const gchar *uuids[] = {FU_IGSC_DEVICE_UUID_MKHI, FU_HECI_DEVICE_UUID_MCHI2};
+	g_autofree gchar *req_hex = fu_igsc_device_bin2hex(req_buf, req_bufsz);
+	g_autoptr(GError) error_local = NULL;
+
+	for (guint i = 0; i < G_N_ELEMENTS(uuids); i++) {
+		g_autofree gchar *res_hex = NULL;
+
+		fu_mei_device_disconnect(FU_MEI_DEVICE(self));
+		g_clear_error(&error_local);
+		if (!fu_mei_device_connect(FU_MEI_DEVICE(self), uuids[i], 0, &error_local)) {
+			g_info("gfsp: cannot connect to MEI client %s: %s",
+			       uuids[i],
+			       error_local->message);
+			continue;
+		}
+		g_info("gfsp: connected to MEI client %s, sending request (%u bytes): %s",
+		       uuids[i],
+		       (guint)req_bufsz,
+		       req_hex);
+		memset(res_buf, 0x0, res_bufsz);
+		if (!fu_igsc_device_command(self,
+					    req_buf,
+					    req_bufsz,
+					    res_buf,
+					    res_bufsz,
+					    &error_local)) {
+			g_info("gfsp: transaction failed on %s: %s",
+			       uuids[i],
+			       error_local->message);
+			continue;
+		}
+		res_hex = fu_igsc_device_bin2hex(res_buf, res_bufsz);
+		g_info("gfsp: response (%u bytes): %s", (guint)res_bufsz, res_hex);
+
+		if (res_bufsz >= 4 && res_buf[3] != 0x0) {
+			g_info("gfsp: client %s returned MKHI result 0x%x", uuids[i], res_buf[3]);
+			continue;
+		}
+		return TRUE;
+	}
+
+	g_set_error_literal(error,
+			    FWUPD_ERROR,
+			    FWUPD_ERROR_NOT_SUPPORTED,
+			    "no MEI client routed the GFSP request successfully");
+	return FALSE;
+}
+
+static gboolean
+fu_igsc_device_get_feature_state(FuIgscDevice *self,
+				 FuIgscDeviceFeatureState *state,
+				 GError **error)
+{
+	guint8 mkhi_result;
+	guint8 res_buf[FU_IGSC_GFSP_GET_FEATURE_STATE_INFO_RES_SIZE] = {0};
+	g_autoptr(FuIgscGfspGetFeatureStateInfoReq) st_req =
+	    fu_igsc_gfsp_get_feature_state_info_req_new();
+	g_autoptr(FuIgscGfspGetFeatureStateInfoRes) st_res = NULL;
+
+	if (!fu_igsc_device_gfsp_command(self,
+					 st_req->buf->data,
+					 st_req->buf->len,
+					 res_buf,
+					 sizeof(res_buf),
+					 error))
+		return FALSE;
+	st_res = fu_igsc_gfsp_get_feature_state_info_res_parse(res_buf, sizeof(res_buf), 0x0, error);
+	if (st_res == NULL)
+		return FALSE;
+
+	g_info("get-feature-state: group_id=0x%x command=0x%x result=0x%x gfsp_cmd=0x%x",
+	       fu_igsc_gfsp_get_feature_state_info_res_get_group_id(st_res),
+	       fu_igsc_gfsp_get_feature_state_info_res_get_command(st_res),
+	       fu_igsc_gfsp_get_feature_state_info_res_get_result(st_res),
+	       fu_igsc_gfsp_get_feature_state_info_res_get_gfsp_cmd(st_res));
+
+	mkhi_result = fu_igsc_gfsp_get_feature_state_info_res_get_result(st_res);
+	if (mkhi_result != 0x0) {
+		g_set_error(error,
+			    FWUPD_ERROR,
+			    FWUPD_ERROR_NOT_SUPPORTED,
+			    "GFSP GetFeatureStateInfo failed, MKHI result 0x%x",
+			    mkhi_result);
+		return FALSE;
+	}
+
+	if (state != NULL) {
+		state->capabilities =
+		    fu_igsc_gfsp_get_feature_state_info_res_get_capabilities(st_res);
+		state->enabled =
+		    fu_igsc_gfsp_get_feature_state_info_res_get_enabled_features(st_res);
+		state->configurable =
+		    fu_igsc_gfsp_get_feature_state_info_res_get_configurable_features(st_res);
+		state->defaults =
+		    fu_igsc_gfsp_get_feature_state_info_res_get_default_features(st_res);
+		state->pending =
+		    fu_igsc_gfsp_get_feature_state_info_res_get_pending_features(st_res);
+		g_info("get-feature-state: capabilities=0x%08x enabled=0x%08x configurable=0x%08x "
+		       "defaults=0x%08x pending=0x%08x",
+		       state->capabilities,
+		       state->enabled,
+		       state->configurable,
+		       state->defaults,
+		       state->pending);
+	}
+
+	return TRUE;
+}
+
+static gboolean
+fu_igsc_device_set_feature_state(FuIgscDevice *self, guint32 enabled_features, GError **error)
+{
+	guint8 mkhi_result;
+	guint8 res_buf[FU_IGSC_GFSP_SET_FEATURE_STATE_RES_SIZE] = {0};
+	g_autoptr(FuIgscGfspSetFeatureStateReq) st_req = fu_igsc_gfsp_set_feature_state_req_new();
+	g_autoptr(FuIgscGfspSetFeatureStateRes) st_res = NULL;
+
+	fu_igsc_gfsp_set_feature_state_req_set_enabled_features(st_req, enabled_features);
+	if (!fu_igsc_device_gfsp_command(self,
+					 st_req->buf->data,
+					 st_req->buf->len,
+					 res_buf,
+					 sizeof(res_buf),
+					 error))
+		return FALSE;
+	st_res = fu_igsc_gfsp_set_feature_state_res_parse(res_buf, sizeof(res_buf), 0x0, error);
+	if (st_res == NULL)
+		return FALSE;
+	mkhi_result = fu_igsc_gfsp_set_feature_state_res_get_result(st_res);
+	if (mkhi_result != 0x0) {
+		g_set_error(error,
+			    FWUPD_ERROR,
+			    FWUPD_ERROR_NOT_SUPPORTED,
+			    "GFSP SetFeatureState failed, MKHI result 0x%x",
+			    mkhi_result);
+		return FALSE;
+	}
+	g_info("set-feature-state: requested enabled=0x%08x, firmware returned enabled=0x%08x",
+	       enabled_features,
+	       fu_igsc_gfsp_set_feature_state_res_get_enabled_features(st_res));
 	return TRUE;
 }
 
@@ -699,6 +932,76 @@ fu_igsc_device_wait_heci_finish_cb(FuDevice *device, gpointer user_data, GError 
 	return TRUE;
 }
 
+static gboolean
+fu_igsc_device_check_b70_gen4_block(FuIgscDevice *self, GError **error)
+{
+	guint max_link_gen;
+	FuIgscDeviceFeatureState state = {0};
+	g_autofree gchar *attr_path = NULL;
+	g_autofree gchar *max_link_speed = NULL;
+	g_autofree gchar *link_path = NULL;
+	g_autoptr(GError) local_error = NULL;
+
+	if (fu_device_get_pid(FU_DEVICE(self)) != FU_IGSC_DEVICE_PID_ARC_PRO_B70)
+		return TRUE;
+
+	link_path = fu_igsc_device_get_link_sysfs_path(self, &local_error);
+	if (link_path == NULL) {
+		g_debug("no PCIe link device: %s", local_error->message);
+		return TRUE;
+	}
+	attr_path = g_build_filename(link_path, "max_link_speed", NULL);
+	if (!g_file_get_contents(attr_path, &max_link_speed, NULL, &local_error)) {
+		g_debug("no PCIe link speed info: %s", local_error->message);
+		return TRUE;
+	}
+	max_link_gen = fu_igsc_device_link_speed_to_gen(max_link_speed);
+	if (!fu_igsc_device_get_feature_state(self, &state, &local_error)) {
+		g_debug("no runtime feature state: %s", local_error->message);
+		return TRUE;
+	}
+
+	if (max_link_gen >= 5 || (state.capabilities & FU_IGSC_DEVICE_FEATURE_PCIE_DOWNGRADE) == 0) {
+		g_debug("Arc Pro B70 does not need the Gen4 downgrade blocked: "
+			"IsPciELinkSpeedAutoDowngradeSupported=%s link device %s max_gen=%u",
+			(state.capabilities & FU_IGSC_DEVICE_FEATURE_PCIE_DOWNGRADE) ? "TRUE"
+										     : "FALSE",
+			link_path,
+			max_link_gen);
+		return TRUE;
+	}
+
+	if ((state.configurable & FU_IGSC_DEVICE_FEATURE_PCIE_DOWNGRADE) == 0) {
+		g_set_error_literal(error,
+				    FWUPD_ERROR,
+				    FWUPD_ERROR_NOT_SUPPORTED,
+				    "failed to disable Gen4 downgrade: the PCIe downgrade feature "
+				    "is not configurable by the host");
+		return FALSE;
+	}
+	if (!fu_igsc_device_set_feature_state(self,
+					      state.enabled &
+						  ~FU_IGSC_DEVICE_FEATURE_PCIE_DOWNGRADE,
+					      error)) {
+		g_prefix_error_literal(error, "failed to disable Gen4 downgrade: ");
+		return FALSE;
+	}
+
+	if (!fu_igsc_device_get_feature_state(self, &state, error)) {
+		g_prefix_error_literal(error,
+				       "failed to verify the Gen5 downgrade pending state: ");
+		return FALSE;
+	}
+	if ((state.pending & FU_IGSC_DEVICE_FEATURE_PCIE_DOWNGRADE) != 0) {
+		g_set_error_literal(error,
+				    FWUPD_ERROR,
+				    FWUPD_ERROR_NOT_SUPPORTED,
+				    "failed to verify the Gen5 downgrade pending state: still active");
+		return FALSE;
+	}
+	return TRUE;
+}
+
 gboolean
 fu_igsc_device_write_blob(FuIgscDevice *self,
 			  FuIgscFwuHeciPayloadType payload_type,
@@ -845,6 +1148,10 @@ fu_igsc_device_write_firmware(FuDevice *device,
 				       stream_payload,
 				       progress,
 				       error))
+		return FALSE;
+
+	/* disable Gen4 downgrade after fwcode update, before oprom/fwdata children */
+	if (!fu_igsc_device_check_b70_gen4_block(self, error))
 		return FALSE;
 
 	/* restart */

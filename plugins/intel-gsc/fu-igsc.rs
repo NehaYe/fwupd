@@ -245,6 +245,63 @@ struct FuIgscFwuHeciGetConfigRes {
     _debug_config: u32le,
 }
 
+// GFSP commands are MKHI messages addressed to the GFSP client group, not FWU commands
+#[repr(u32le)]
+enum FuIgscGfspCmdId {
+    SetEccCfg = 0x8,            // ATS-M only, returns not-supported on BMG
+    GetEccCfg = 0x9,            // ATS-M only, returns not-supported on BMG
+    SetFeatureState = 0xF,      // BMG configurable-features set
+    GetFeatureStateInfo = 0x10, // BMG configurable-features get
+}
+
+#[derive(New, Default)]
+#[repr(C, packed)]
+struct FuIgscGfspGetFeatureStateInfoReq {
+    group_id: u8 == 0x31,
+    command: u8 == 0x0,
+    _rsvd: u8,
+    result: u8 == 0x0,
+    gfsp_cmd: FuIgscGfspCmdId == GetFeatureStateInfo,
+}
+
+// header fields are deliberately unconstrained so a mismatch is logged, not fatal
+#[derive(Parse, Default)]
+#[repr(C, packed)]
+struct FuIgscGfspGetFeatureStateInfoRes {
+    group_id: u8,
+    command: u8,
+    _rsvd: u8,
+    result: u8,
+    gfsp_cmd: u32le,
+    capabilities: u32le,
+    enabled_features: u32le,
+    configurable_features: u32le,
+    pending_features: u32le,
+    default_features: u32le,
+}
+
+#[derive(New, Default)]
+#[repr(C, packed)]
+struct FuIgscGfspSetFeatureStateReq {
+    group_id: u8 == 0x31,
+    command: u8 == 0x0,
+    _rsvd: u8,
+    result: u8 == 0x0,
+    gfsp_cmd: FuIgscGfspCmdId == SetFeatureState,
+    enabled_features: u32le,
+}
+
+#[derive(Parse, Default)]
+#[repr(C, packed)]
+struct FuIgscGfspSetFeatureStateRes {
+    group_id: u8,
+    command: u8,
+    _rsvd: u8,
+    result: u8,
+    gfsp_cmd: u32le,
+    enabled_features: u32le,
+}
+
 // End
 #[derive(New, Default)]
 #[repr(C, packed)]
